@@ -1,0 +1,331 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["msal"]
+# ///
+"""Microsoft Teams CLI for Claude Code."""
+
+import argparse
+import json
+import html
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import msal
+
+DIR = Path.home() / ".config" / "teams-cli"
+GRAPH = "https://graph.microsoft.com/v1.0"
+SCOPES = [
+    "User.Read",
+    "Chat.Read",
+    "ChannelMessage.Read.All",
+    "Team.ReadBasic.All",
+    "Channel.ReadBasic.All",
+]
+
+# --- Auth ---
+
+
+def load_config():
+    p = DIR / "config.json"
+    if not p.exists():
+        print("No config found. Run: teams setup", file=sys.stderr)
+        sys.exit(1)
+    return json.loads(p.read_text())
+
+
+def get_token():
+    cfg = load_config()
+    cache = msal.SerializableTokenCache()
+    cp = DIR / "cache.json"
+    if cp.exists():
+        cache.deserialize(cp.read_text())
+
+    app = msal.PublicClientApplication(
+        cfg["client_id"],
+        authority=f"https://login.microsoftonline.com/{cfg['tenant_id']}",
+        token_cache=cache,
+    )
+
+    for acct in app.get_accounts():
+        result = app.acquire_token_silent(SCOPES, account=acct)
+        if result and "access_token" in result:
+            if cache.has_state_changed:
+                cp.write_text(cache.serialize())
+            return result["access_token"]
+
+    flow = app.initiate_device_flow(scopes=SCOPES)
+    if "user_code" not in flow:
+        print(f"Could not start auth flow: {flow}", file=sys.stderr)
+        sys.exit(1)
+    print(flow["message"], file=sys.stderr)
+    result = app.acquire_token_by_device_flow(flow)
+    if "access_token" not in result:
+        print(f"Auth failed: {result.get('error_description')}", file=sys.stderr)
+        sys.exit(1)
+    cp.write_text(cache.serialize())
+    return result["access_token"]
+
+
+_token = None
+
+
+def token():
+    global _token
+    if not _token:
+        _token = get_token()
+    return _token
+
+
+# --- Graph API helpers ---
+
+
+def api(method, path, body=None, params=None):
+    url = path if path.startswith("http") else f"{GRAPH}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    data = json.dumps(body).encode() if body else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token()}",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        print(f"API error {e.code}: {body}", file=sys.stderr)
+        sys.exit(1)
+
+
+def get(path, **params):
+    return api("GET", path, params=params or None)
+
+
+def post(path, body):
+    return api("POST", path, body=body)
+
+
+# --- Helpers ---
+
+
+def strip_html(s):
+    return html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+
+
+def parse_since(s):
+    if not s:
+        return None
+    units = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+    if len(s) > 1 and s[-1] in units and s[:-1].isdigit():
+        dt = datetime.now(timezone.utc) - timedelta(**{units[s[-1]]: int(s[:-1])})
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return s
+
+
+def fmt_msg(m):
+    fr = m.get("from") or {}
+    user = fr.get("user") or fr.get("application") or {}
+    who = user.get("displayName", "unknown")
+    ts = m.get("createdDateTime", "")[:19].replace("T", " ")
+    body = strip_html((m.get("body") or {}).get("content", ""))
+    if not body:
+        return None
+    return f"[{ts}] @{who}:\n  {body}"
+
+
+def output(items, args, formatter=None):
+    if getattr(args, "json", False):
+        print(json.dumps(items, indent=2))
+        return
+    if not items:
+        print("No results.")
+        return
+    for item in items:
+        if formatter:
+            line = formatter(item)
+            if line:
+                print(line)
+                print()
+        else:
+            print(item)
+
+
+# --- Commands ---
+
+
+def cmd_setup(_args):
+    DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    print("Get the Client ID and Tenant ID from your Microsoft Teams admin.")
+    print()
+    client_id = input("Client ID: ").strip()
+    tenant_id = input("Tenant ID (or 'common'): ").strip() or "common"
+    (DIR / "config.json").write_text(
+        json.dumps({"client_id": client_id, "tenant_id": tenant_id}, indent=2)
+    )
+    print("\nConfig saved. Authenticating...")
+    me = get("/me")
+    print(f"Authenticated as {me.get('displayName')} ({me.get('mail')})")
+
+
+def cmd_search(args):
+    body = {
+        "requests": [
+            {
+                "entityTypes": ["message"],
+                "query": {"queryString": args.query},
+                "from": 0,
+                "size": args.top,
+            }
+        ]
+    }
+    r = post("/search/query", body)
+    hits = []
+    for v in r.get("value", []):
+        for hc in v.get("hitsContainers", []):
+            hits.extend(hc.get("hits", []))
+    if getattr(args, "json", False):
+        print(json.dumps(hits, indent=2))
+        return
+    if not hits:
+        print("No results.")
+        return
+    for h in hits:
+        res = h.get("resource", {})
+        line = fmt_msg(res)
+        if line:
+            print(line)
+        else:
+            print(f"  {strip_html(h.get('summary', ''))[:200]}")
+        print()
+
+
+def cmd_teams(args):
+    teams = get("/me/joinedTeams").get("value", [])
+    if getattr(args, "json", False):
+        print(json.dumps(teams, indent=2))
+        return
+    for t in teams:
+        print(f"{t['id']}  {t.get('displayName', '?')}")
+
+
+def cmd_channels(args):
+    channels = get(f"/teams/{args.team_id}/channels").get("value", [])
+    if getattr(args, "json", False):
+        print(json.dumps(channels, indent=2))
+        return
+    for c in channels:
+        print(f"{c['id']}  {c.get('displayName', '?')}")
+
+
+def cmd_messages(args):
+    params = {"$top": str(args.top), "$orderby": "lastModifiedDateTime desc"}
+    msgs = get(
+        f"/teams/{args.team_id}/channels/{args.channel_id}/messages", **params
+    ).get("value", [])
+    since = parse_since(args.since)
+    if since:
+        msgs = [m for m in msgs if m.get("createdDateTime", "") >= since]
+    if getattr(args, "json", False):
+        print(json.dumps(msgs, indent=2))
+        return
+    for m in reversed(msgs):
+        line = fmt_msg(m)
+        if line:
+            print(line)
+            print()
+
+
+def cmd_chats(args):
+    chats = get("/me/chats", **{"$top": str(args.top), "$expand": "members"}).get(
+        "value", []
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(chats, indent=2))
+        return
+    for c in chats:
+        members = [m.get("displayName", "?") for m in c.get("members", [])]
+        topic = c.get("topic") or ", ".join(members[:4])
+        kind = c.get("chatType", "")
+        print(f"{c['id']}  [{kind}] {topic}")
+
+
+def cmd_chat(args):
+    params = {"$top": str(args.top), "$orderby": "lastModifiedDateTime desc"}
+    msgs = get(f"/me/chats/{args.chat_id}/messages", **params).get("value", [])
+    since = parse_since(args.since)
+    if since:
+        msgs = [m for m in msgs if m.get("createdDateTime", "") >= since]
+    if getattr(args, "json", False):
+        print(json.dumps(msgs, indent=2))
+        return
+    for m in reversed(msgs):
+        line = fmt_msg(m)
+        if line:
+            print(line)
+            print()
+
+
+# --- Main ---
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="teams",
+        description="Microsoft Teams CLI for Claude Code",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("setup", help="Configure Azure app credentials")
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    s = sub.add_parser("search", help="Search messages across Teams", parents=[common])
+    s.add_argument("query", help="Search query (KQL supported)")
+    s.add_argument("--top", type=int, default=25, help="Max results")
+
+    sub.add_parser("teams", help="List joined teams", parents=[common])
+
+    s = sub.add_parser("channels", help="List channels in a team", parents=[common])
+    s.add_argument("team_id", help="Team ID")
+
+    s = sub.add_parser("messages", help="Get channel messages", parents=[common])
+    s.add_argument("team_id", help="Team ID")
+    s.add_argument("channel_id", help="Channel ID")
+    s.add_argument("--top", type=int, default=50, help="Max messages")
+    s.add_argument("--since", help="Time filter: 2h, 1d, 2024-01-15T00:00:00Z")
+
+    s = sub.add_parser("chats", help="List recent chats", parents=[common])
+    s.add_argument("--top", type=int, default=20, help="Max chats")
+
+    s = sub.add_parser("chat", help="Get chat messages", parents=[common])
+    s.add_argument("chat_id", help="Chat ID")
+    s.add_argument("--top", type=int, default=50, help="Max messages")
+    s.add_argument("--since", help="Time filter: 2h, 1d, 2024-01-15T00:00:00Z")
+
+    args = p.parse_args()
+    cmds = {
+        "setup": cmd_setup,
+        "search": cmd_search,
+        "teams": cmd_teams,
+        "channels": cmd_channels,
+        "messages": cmd_messages,
+        "chats": cmd_chats,
+        "chat": cmd_chat,
+    }
+    cmds[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
